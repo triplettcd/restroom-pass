@@ -1,0 +1,487 @@
+import React, { useState, useEffect, useRef } from 'react';
+import { initializeApp } from 'firebase/app';
+import { getAuth, signInWithCustomToken, signInAnonymously, onAuthStateChanged } from 'firebase/auth';
+import { getFirestore, doc, collection, query, onSnapshot, addDoc, updateDoc, serverTimestamp } from 'firebase/firestore';
+
+// Define the App component as a functional component.
+const App = () => {
+  // State variables for managing application data and UI
+  const [db, setDb] = useState(null);
+  const [auth, setAuth] = useState(null);
+  const [userId, setUserId] = useState(null);
+  const [isAuthReady, setIsAuthReady] = useState(false);
+  const [passes, setPasses] = useState([]);
+  const [currentStudent, setCurrentStudent] = useState('');
+  // *** FIX: Changed the initialization to use useState(null) instead of a direct assignment.
+  const [currentPass, setCurrentPass] = useState(null); // The currently active pass
+  const [adminMode, setAdminMode] = useState(false);
+  const [selectedDeviceId, setSelectedDeviceId] = useState('1');
+  const [selectedPeriod, setSelectedPeriod] = useState('3rd Period');
+  const [loading, setLoading] = useState(true);
+  const [searchQuery, setSearchQuery] = useState(''); // New state for admin search
+  const [timeRemaining, setTimeRemaining] = useState(0); // New state for the countdown timer
+
+  // Reference for the student name input field to focus on it.
+  const studentInputRef = useRef(null);
+
+  // Constants for class periods and device IDs.
+  const periods = ['3rd Period', '4th Period', '5th Period', '6th Period', '7th Period', '8th Period'];
+  const deviceIds = Array.from({ length: 35 }, (_, i) => (i + 1).toString());
+  const initialTimeLimitMinutes = 6;
+
+  // This useEffect hook handles Firebase initialization and authentication.
+  useEffect(() => {
+    try {
+      // Access the global Firebase configuration and app ID.
+      const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : {};
+      const firebaseApp = initializeApp(firebaseConfig);
+      const firestoreDb = getFirestore(firebaseApp);
+      const firebaseAuth = getAuth(firebaseApp);
+
+      setDb(firestoreDb);
+      setAuth(firebaseAuth);
+
+      // Listen for authentication state changes.
+      const unsubscribeAuth = onAuthStateChanged(firebaseAuth, (user) => {
+        if (user) {
+          setUserId(user.uid);
+        } else {
+          // If the user logs out, sign in anonymously to maintain a session.
+          signInAnonymously(firebaseAuth).catch((error) => console.error("Anonymous sign-in failed:", error));
+        }
+        setIsAuthReady(true);
+      });
+
+      // Handle custom token sign-in if it's provided by the environment.
+      if (typeof __initial_auth_token !== 'undefined') {
+        signInWithCustomToken(firebaseAuth, __initial_auth_token)
+          .catch((error) => console.error("Custom token sign-in failed:", error));
+      } else {
+        // Fallback to anonymous sign-in if no custom token is available.
+        signInAnonymously(firebaseAuth)
+          .catch((error) => console.error("Anonymous sign-in failed:", error));
+      }
+
+      // Cleanup function for the auth state listener.
+      return () => unsubscribeAuth();
+    } catch (error) {
+      console.error("Firebase initialization error:", error);
+    }
+  }, []);
+
+  // This useEffect hook sets up the Firestore real-time listener.
+  useEffect(() => {
+    // Only proceed if Firebase is ready and we have a user ID.
+    if (db && userId && isAuthReady) {
+      const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+      const passesCollection = collection(db, `artifacts/${appId}/users/${userId}/passes`);
+      const q = query(passesCollection);
+
+      const unsubscribe = onSnapshot(q, (querySnapshot) => {
+        const passList = [];
+        let currentActivePass = null;
+        querySnapshot.forEach((doc) => {
+          const passData = { id: doc.id, ...doc.data() };
+          passList.push(passData);
+
+          // Check if this pass is the active one for the currently selected device.
+          // *** FIX: Changed the check to use passData.checkOut, as "check out" is now the start time.
+          if (passData.deviceId === selectedDeviceId && !passData.checkIn) {
+            currentActivePass = passData;
+          }
+        });
+
+        // Sort in memory to avoid Firestore index issues.
+        // *** FIX: Sorted by checkOut instead of checkIn.
+        passList.sort((a, b) => (b.checkOut ? b.checkOut.toDate() : 0) - (a.checkOut ? a.checkOut.toDate() : 0));
+        setPasses(passList);
+        setCurrentPass(currentActivePass);
+        setLoading(false);
+      }, (error) => {
+        console.error("Error fetching passes: ", error);
+        setLoading(false);
+      });
+
+      // Cleanup the listener when the component unmounts.
+      return () => unsubscribe();
+    }
+  }, [db, userId, isAuthReady, selectedDeviceId]); // Dependency on selectedDeviceId is crucial here
+
+  // New useEffect hook to handle the countdown timer.
+  useEffect(() => {
+    if (currentPass) {
+      const timerInterval = setInterval(() => {
+        // *** FIX: Used currentPass.checkOut as the start time.
+        const checkOutTime = currentPass.checkOut.toDate().getTime();
+        const now = new Date().getTime();
+        const timeLimitMillis = currentPass.timeLimitMinutes * 60 * 1000;
+        const elapsedTimeMillis = now - checkOutTime;
+        // The timer now calculates the remaining time as a potentially negative number
+        // to show how much time has passed since the limit was exceeded.
+        const remaining = timeLimitMillis - elapsedTimeMillis;
+        setTimeRemaining(remaining);
+      }, 1000);
+
+      // Cleanup function to clear the interval.
+      return () => clearInterval(timerInterval);
+    } else {
+      // Reset timer if there's no active pass.
+      setTimeRemaining(0);
+    }
+  }, [currentPass]);
+
+  // Function to format the time in MM:SS.
+  const formatTime = (millis) => {
+    const sign = millis < 0 ? '-' : '';
+    const absoluteMillis = Math.abs(millis);
+    const totalSeconds = Math.floor(absoluteMillis / 1000);
+    const minutes = Math.floor(totalSeconds / 60);
+    const seconds = totalSeconds % 60;
+    return `${sign}${minutes.toString().padStart(2, '0')}:${seconds.toString().padStart(2, '0')}`;
+  };
+  
+  // Function to handle the student check-out process.
+  // *** FIX: Renamed handleCheckIn to handleCheckOut and updated logic.
+  const handleCheckOut = async () => {
+    if (!db || !userId || !currentStudent || currentPass) {
+      console.error("Cannot check out. Database not ready, no student name, or a pass is already active.");
+      return;
+    }
+    
+    // Create the data object for the new pass.
+    const newPass = {
+      studentName: currentStudent,
+      checkOut: serverTimestamp(), // *** FIX: Changed from checkIn to checkOut.
+      period: selectedPeriod,
+      deviceId: selectedDeviceId,
+      userId: userId,
+      status: 'checked-out',
+      timeLimitMinutes: initialTimeLimitMinutes // Set the initial time limit
+    };
+
+    try {
+      const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+      const passesCollection = collection(db, `artifacts/${appId}/users/${userId}/passes`);
+      await addDoc(passesCollection, newPass);
+      setCurrentStudent('');
+      if (studentInputRef.current) {
+        studentInputRef.current.focus();
+      }
+    } catch (e) {
+      console.error("Error adding document: ", e);
+    }
+  };
+
+  // Function to handle the student check-in process.
+  // *** FIX: Renamed handleCheckOut to handleCheckIn and updated logic.
+  const handleCheckIn = async () => {
+    if (!db || !userId || !currentPass) {
+      console.error("Cannot check in. No active pass found.");
+      return;
+    }
+
+    try {
+      const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+      const passesCollection = collection(db, `artifacts/${appId}/users/${userId}/passes`);
+      const passDocRef = doc(passesCollection, currentPass.id);
+      
+      await updateDoc(passDocRef, {
+        checkIn: serverTimestamp(), // *** FIX: Changed from checkOut to checkIn.
+        status: 'checked-in'
+      });
+      setCurrentPass(null); // Clear the active pass from state.
+      if (studentInputRef.current) {
+        studentInputRef.current.focus();
+      }
+    } catch (e) {
+      console.error("Error updating document: ", e);
+    }
+  };
+
+  // New function to extend an active pass's time limit by 1 minute.
+  const handleExtendPassTime = async (passId, currentTimeLimit) => {
+    if (!db || !userId) {
+      console.error("Cannot extend time. Database not ready or not authenticated.");
+      return;
+    }
+    try {
+      const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+      const passesCollection = collection(db, `artifacts/${appId}/users/${userId}/passes`);
+      const passDocRef = doc(passesCollection, passId);
+
+      await updateDoc(passDocRef, {
+        timeLimitMinutes: currentTimeLimit + 1
+      });
+    } catch (e) {
+      console.error("Error extending pass time: ", e);
+    }
+  };
+
+  // Function to get the start of the current week (Monday).
+  const getStartOfWeek = () => {
+    const today = new Date();
+    const day = today.getDay();
+    const diff = today.getDate() - day + (day === 0 ? -6 : 1); // Adjust for Monday
+    const startOfWeek = new Date(today.setDate(diff));
+    startOfWeek.setHours(0, 0, 0, 0);
+    return startOfWeek;
+  };
+
+  // Function to calculate weekly counts for each student.
+  const getWeeklyCounts = () => {
+    const startOfWeek = getStartOfWeek();
+    const weeklyCounts = {};
+    
+    // Filter passes from the current week.
+    // *** FIX: Filtered by checkOut instead of checkIn.
+    const weeklyPasses = passes.filter(pass => pass.checkOut && pass.checkOut.toDate() >= startOfWeek);
+    
+    weeklyPasses.forEach(pass => {
+      const studentName = pass.studentName;
+      if (weeklyCounts[studentName]) {
+        weeklyCounts[studentName]++;
+      } else {
+        weeklyCounts[studentName] = 1;
+      }
+    });
+    
+    // Sort students by their weekly count in descending order.
+    const sortedCounts = Object.entries(weeklyCounts).sort(([, countA], [, countB]) => countB - countA);
+    return sortedCounts;
+  };
+
+  // Filter passes based on the search query.
+  const filteredPasses = passes.filter(pass =>
+    pass.studentName.toLowerCase().includes(searchQuery.toLowerCase())
+  );
+  
+  // Render the main application UI.
+  return (
+    <div className="min-h-screen bg-gray-100 flex items-center justify-center p-4 antialiased">
+      <div className="w-full max-w-lg bg-white rounded-2xl shadow-xl overflow-hidden">
+        
+        {/* Header and Admin Toggle */}
+        <div className="bg-gray-800 text-white p-6 rounded-t-2xl flex justify-between items-center">
+          {/* *** FIX: Changed the title. */}
+          <h1 className="text-2xl font-bold font-inter">Mr. Triplett, B-103 - Restroom Pass App</h1>
+          <button
+            onClick={() => setAdminMode(!adminMode)}
+            className="bg-gray-700 text-sm font-semibold py-1 px-3 rounded-full hover:bg-gray-600 transition-colors"
+          >
+            {adminMode ? 'Student View' : 'Admin View'}
+          </button>
+        </div>
+
+        {/* Loading State */}
+        {loading && (
+          <div className="flex items-center justify-center p-8">
+            <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-gray-900"></div>
+            <p className="ml-4 text-gray-600">Loading...</p>
+          </div>
+        )}
+
+        {/* Main Content (conditionally rendered based on loading and adminMode) */}
+        {!loading && (
+          <>
+            {/* Student View */}
+            {!adminMode && (
+              <div className="p-6 space-y-6">
+                <div className="flex flex-col items-center space-y-4">
+                  {/* Device ID Selector */}
+                  <div className="w-full">
+                    <label className="block text-sm font-medium text-gray-700 mb-1">Select Device ID</label>
+                    <div className="relative">
+                      <select
+                        value={selectedDeviceId}
+                        onChange={(e) => setSelectedDeviceId(e.target.value)}
+                        className="block w-full rounded-md border-gray-300 shadow-sm focus:border-indigo-500 focus:ring-indigo-500 sm:text-sm appearance-none pr-8"
+                        disabled={currentPass !== null}
+                      >
+                        {deviceIds.map(id => (
+                          <option key={id} value={id}>{id}</option>
+                        ))}
+                      </select>
+                      <div className="pointer-events-none absolute inset-y-0 right-0 flex items-center px-2 text-gray-700">
+                        <svg className="h-4 w-4" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+                          <path fillRule="evenodd" d="M5.293 7.293a1 1 0 011.414 0L10 10.586l3.293-3.293a1 1 0 111.414 1.414l-4 4a1 1 0 01-1.414 0l-4-4a1 1 0 010-1.414z" clipRule="evenodd" />
+                        </svg>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Period Selector */}
+                  <div className="w-full">
+                    <label className="block text-sm font-medium text-gray-700 mb-1">Select Period</label>
+                    <div className="relative">
+                      <select
+                        value={selectedPeriod}
+                        onChange={(e) => setSelectedPeriod(e.target.value)}
+                        className="block w-full rounded-md border-gray-300 shadow-sm focus:border-indigo-500 focus:ring-indigo-500 sm:text-sm appearance-none pr-8"
+                      >
+                        {periods.map(period => (
+                          <option key={period} value={period}>{period}</option>
+                        ))}
+                      </select>
+                      <div className="pointer-events-none absolute inset-y-0 right-0 flex items-center px-2 text-gray-700">
+                        <svg className="h-4 w-4" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+                          <path fillRule="evenodd" d="M5.293 7.293a1 1 0 011.414 0L10 10.586l3.293-3.293a1 1 0 111.414 1.414l-4 4a1 1 0 01-1.414 0l-4-4a1 1 0 010-1.414z" clipRule="evenodd" />
+                        </svg>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Student Name Input */}
+                  <input
+                    type="text"
+                    value={currentStudent}
+                    onChange={(e) => setCurrentStudent(e.target.value)}
+                    placeholder="Enter your name"
+                    ref={studentInputRef}
+                    disabled={currentPass !== null}
+                    className="w-full px-4 py-2 border border-gray-300 rounded-lg shadow-sm focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 transition-colors"
+                  />
+                  
+                  {/* Action Buttons */}
+                  {!currentPass ? (
+                    <button
+                      onClick={handleCheckOut} // *** FIX: Changed to call handleCheckOut.
+                      disabled={!currentStudent}
+                      className={`w-full py-3 rounded-lg text-white font-bold text-lg transition-all transform hover:scale-105 ${!currentStudent ? 'bg-gray-400 cursor-not-allowed' : 'bg-indigo-600 hover:bg-indigo-700 shadow-lg'}`}
+                    >
+                      Check Out {/* *** FIX: Changed the text. */}
+                    </button>
+                  ) : (
+                    <>
+                      <div className="text-center font-bold">
+                        {/* FIX: Conditional text for "Time Remaining" vs "Time Over" */}
+                        {timeRemaining >= 0 ? 'Time Remaining:' : 'Time Over:'} <span className={timeRemaining <= 0 ? 'text-red-500' : 'text-green-600'}>{formatTime(timeRemaining)}</span>
+                      </div>
+                      <button
+                        onClick={handleCheckIn} // *** FIX: Changed to call handleCheckIn.
+                        className="w-full py-3 rounded-lg text-white font-bold text-lg bg-green-500 hover:bg-green-600 shadow-lg transition-all transform hover:scale-105"
+                      >
+                        Check In ({currentPass.studentName}) {/* *** FIX: Changed the text. */}
+                      </button>
+                    </>
+                  )}
+                </div>
+
+                {/* Pass History for this device */}
+                <div className="mt-6">
+                  <h2 className="text-lg font-semibold text-gray-800 border-b pb-2 mb-4">Your Recent Passes</h2>
+                  <div className="h-64 overflow-y-auto space-y-3">
+                    {passes
+                      .filter(pass => pass.deviceId === selectedDeviceId)
+                      .map(pass => (
+                        <div key={pass.id} className="bg-gray-50 p-4 rounded-lg shadow-sm">
+                          <p className="text-sm font-medium text-gray-800">{pass.studentName}</p>
+                          <p className="text-xs text-gray-500">{pass.period}</p>
+                          <p className="text-xs text-gray-500 mt-1">
+                            Check Out: {pass.checkOut ? pass.checkOut.toDate().toLocaleTimeString() : 'N/A'} {/* *** FIX: Changed the label. */}
+                          </p>
+                          <p className="text-xs text-gray-500">
+                            Check In: {pass.checkIn ? pass.checkIn.toDate().toLocaleTimeString() : 'In Progress'} {/* *** FIX: Changed the label. */}
+                          </p>
+                        </div>
+                      ))}
+                  </div>
+                </div>
+              </div>
+            )}
+            
+            {/* Admin View */}
+            {adminMode && (
+              <div className="p-6 space-y-6">
+                <div className="text-center mb-4">
+                  <p className="text-sm text-gray-500 mb-1">Your Admin ID (Share with other admins)</p>
+                  <p className="font-mono text-gray-700 text-sm break-words">{userId}</p>
+                </div>
+                
+                {/* Search Bar */}
+                <div className="mb-4">
+                  <label className="block text-sm font-medium text-gray-700 mb-1">Search Students</label>
+                  <input
+                    type="text"
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    placeholder="Search by student name..."
+                    className="w-full px-4 py-2 border border-gray-300 rounded-lg shadow-sm focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 transition-colors"
+                  />
+                </div>
+                
+                {/* Weekly Count Section */}
+                <div>
+                  <h2 className="text-lg font-semibold text-gray-800 border-b pb-2 mb-4">Weekly Counts</h2>
+                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-4">
+                    {getWeeklyCounts().map(([studentName, count]) => (
+                      <div key={studentName} className="bg-blue-50 p-4 rounded-lg text-center shadow-sm">
+                        <p className="text-xl font-bold text-blue-700">{count}</p>
+                        <p className="text-sm text-blue-600 mt-1">{studentName}</p>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+
+                {/* All Passes Table */}
+                <div className="mt-6">
+                  <h2 className="text-lg font-semibold text-gray-800 border-b pb-2 mb-4">All Passes</h2>
+                  <div className="overflow-x-auto h-96 overflow-y-auto">
+                    <table className="min-w-full divide-y divide-gray-200">
+                      <thead className="bg-gray-50 sticky top-0">
+                        <tr>
+                          <th scope="col" className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Student</th>
+                          <th scope="col" className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Period</th>
+                          <th scope="col" className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Device ID</th>
+                          <th scope="col" className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Check Out</th> {/* *** FIX: Changed the label. */}
+                          <th scope="col" className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Check In</th> {/* *** FIX: Changed the label. */}
+                          <th scope="col" className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Actions</th>
+                        </tr>
+                      </thead>
+                      <tbody className="bg-white divide-y divide-gray-200">{filteredPasses.map(pass => (
+                          <tr key={pass.id}>
+                            <td className="px-6 py-4 whitespace-nowrap text-sm font-medium text-gray-900">{pass.studentName}</td>
+                            <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500">{pass.period}</td>
+                            <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500">{pass.deviceId}</td>
+                            <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500">
+                              {pass.checkOut ? pass.checkOut.toDate().toLocaleString() : 'N/A'} {/* *** FIX: Changed the field. */}
+                            </td>
+                            {/* *** FIX: Added logic to show the time status in the admin table. */}
+                            <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500">
+                              {pass.checkIn ? pass.checkIn.toDate().toLocaleString() : // *** FIX: Changed the field.
+                                <>
+                                  <span className="text-red-500">In Progress</span>
+                                  {/* Inline timer calculation for admin view */}
+                                  {pass.checkOut && pass.checkOut.toDate() && ( // *** FIX: Changed the field.
+                                    <span className="ml-2 font-bold text-red-500">
+                                      {formatTime(pass.timeLimitMinutes * 60 * 1000 - (new Date().getTime() - pass.checkOut.toDate().getTime()))} // *** FIX: Changed the field.
+                                    </span>
+                                  )}
+                                </>
+                              }
+                            </td>
+                            <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500">
+                              {!pass.checkIn && ( // *** FIX: Changed the check.
+                                <button
+                                  onClick={() => handleExtendPassTime(pass.id, pass.timeLimitMinutes)}
+                                  className="text-white bg-blue-500 hover:bg-blue-600 font-bold py-1 px-2 rounded-md text-xs transition-colors"
+                                >
+                                  Extend 1 Min
+                                </button>
+                              )}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              </div>
+            )}
+          </>
+        )}
+      </div>
+    </div>
+  );
+};
+
+export default App;
